@@ -331,6 +331,26 @@ enum GmailSearchQuery {
     }
 }
 
+/// Builds an IMAP sequence set from UIDs, collapsing consecutive runs (`101,102,103,110` -> `101:103,110`)
+/// so a large selection does not produce a very long command line.
+enum IMAPUIDSet {
+    static func make(_ uids: [Int]) -> String? {
+        let unique = Array(Set(uids.filter { $0 > 0 })).sorted()
+        guard var runStart = unique.first else { return nil }
+        var previous = runStart
+        var parts: [String] = []
+        func close() { parts.append(runStart == previous ? "\(runStart)" : "\(runStart):\(previous)") }
+        for uid in unique.dropFirst() {
+            if uid == previous + 1 { previous = uid; continue }
+            close()
+            runStart = uid
+            previous = uid
+        }
+        close()
+        return parts.joined(separator: ",")
+    }
+}
+
 enum IMAPCommandText {
     /// Wraps `value` in an IMAP quoted string. Rejects CR, LF, NUL and other control characters, which
     /// would otherwise end the command early and let a value inject its own IMAP commands.
@@ -863,6 +883,7 @@ private actor IMAPSession {
         try await loadCapabilities()
         if capabilities.contains("MOVE") {
             let moveCommand = "UID MOVE \(uidSet) \(try quote(destination))"
+            Self.log.info("[\(self.logTag, privacy: .public)] UID MOVE of \(uids.count, privacy: .public) messages, command \(moveCommand.utf8.count, privacy: .public) bytes")
             do {
                 _ = try await command(moveCommand)
             } catch IMAPError.protocolError(let detail) where detail.localizedCaseInsensitiveContains("SYSTEM ERROR") {
@@ -895,9 +916,7 @@ private actor IMAPSession {
     }
 
     private func makeUIDSet(_ uids: [Int]) -> String? {
-        let uniqueUIDs = Array(Set(uids.filter { $0 > 0 })).sorted()
-        guard !uniqueUIDs.isEmpty else { return nil }
-        return uniqueUIDs.map(String.init).joined(separator: ",")
+        IMAPUIDSet.make(uids)
     }
 
     private func loadCapabilities() async throws {
@@ -925,6 +944,29 @@ private actor IMAPSession {
     }
 
     private func command(_ command: String) async throws -> Response {
+        let verb = Self.logVerb(command)
+        let started = ContinuousClock.now
+        do {
+            return try await runCommand(command)
+        } catch {
+            // Kind only: server text and our arguments can contain folder names or addresses.
+            Self.log.error("[\(self.logTag, privacy: .public)] \(verb, privacy: .public) FAILED after \(Self.seconds(ContinuousClock.now - started), privacy: .public)s: \(Self.failureKind(error), privacy: .public)")
+            throw error
+        }
+    }
+
+    private static func failureKind(_ error: Error) -> String {
+        switch error {
+        case IMAPError.connection(let detail): "connection: \(detail)"
+        case IMAPError.timeout: "timeout"
+        case IMAPError.protocolError: "server rejected the command"
+        case IMAPError.responseTooLarge: "response too large"
+        case is CancellationError: "cancelled"
+        default: String(describing: type(of: error))
+        }
+    }
+
+    private func runCommand(_ command: String) async throws -> Response {
         let tag = String(format: "A%04d", nextTag)
         nextTag += 1
         let verb = Self.logVerb(command)
@@ -1395,7 +1437,7 @@ enum IMAPServerResponseParser {
         return nil
     }
 
-    private static func formatDate(_ date: Date) -> String {
+    static func formatDate(_ date: Date) -> String {
         let calendar = Calendar.current
         let formatter = DateFormatter()
         formatter.locale = .current
@@ -1403,6 +1445,8 @@ enum IMAPServerResponseParser {
             formatter.dateFormat = "h:mm a"
         } else if calendar.isDateInYesterday(date) {
             formatter.dateFormat = "'Yesterday,' h:mm a"
+        } else if calendar.component(.year, from: date) < calendar.component(.year, from: Date()) {
+            formatter.dateFormat = "MMM d, yyyy, h:mm a"
         } else {
             formatter.dateFormat = "MMM d, h:mm a"
         }

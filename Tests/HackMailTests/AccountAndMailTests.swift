@@ -266,6 +266,19 @@ final class AccountAndMailTests: XCTestCase {
         XCTAssertEqual(message?.mailboxPath, "INBOX")
     }
 
+    func testMessageDateIncludesYearForDatesBeforeCurrentYear() throws {
+        let calendar = Calendar.current
+        let currentYear = calendar.component(.year, from: Date())
+        let date = try XCTUnwrap(calendar.date(from: DateComponents(
+            year: currentYear - 1,
+            month: 6,
+            day: 15,
+            hour: 12
+        )))
+
+        XCTAssertTrue(IMAPServerResponseParser.formatDate(date).contains(String(currentYear - 1)))
+    }
+
     func testIMAPBodyStructureListsNamedAttachmentsButNotInlineCIDImages() {
         let attachments = IMAPAttachmentParser.parse([
             #"* 4 FETCH (UID 99 BODYSTRUCTURE (("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 10 1 NIL NIL NIL) ("APPLICATION" "OCTET-STREAM" ("NAME" "notes.md") NIL NIL "BASE64" 12 ("ATTACHMENT" ("FILENAME" "notes.md")) NIL NIL) "MIXED" ("BOUNDARY" "mixed") NIL NIL))"#
