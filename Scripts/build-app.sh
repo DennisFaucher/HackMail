@@ -6,6 +6,8 @@ cd "$ROOT"
 
 # The bundle identifier lives in Scripts/bundle-identifier.txt so this script is the same for every checkout.
 BUNDLE_ID="$(tr -d '[:space:]' < "$ROOT/Scripts/bundle-identifier.txt")"
+APP_VERSION="${APP_VERSION:-1.0.1}"
+BUILD_NUMBER="${BUILD_NUMBER:-2}"
 
 swift build --configuration release
 BIN_PATH="$(swift build --configuration release --show-bin-path)"
@@ -39,9 +41,9 @@ cat > "$APP_PATH/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${BUILD_NUMBER}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSApplicationCategoryType</key>
