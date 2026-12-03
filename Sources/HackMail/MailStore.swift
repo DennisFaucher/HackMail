@@ -106,6 +106,19 @@ final class MailStore: ObservableObject {
             persistAccounts()
         }
         selectedAccount = accounts.first?.email
+        Self.registerSleepHandler()
+    }
+
+    /// Registered once per process: shared Gmail read connections do not survive sleep, so close them first
+    /// instead of letting the next click wait on a dead socket.
+    private static let sleepHandlerRegistration: Void = {
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { _ in
+            Task { await GmailIMAPClient.closeReaderConnections() }
+        }
+    }()
+
+    private static func registerSleepHandler() {
+        _ = sleepHandlerRegistration
     }
 
     var filteredMessages: [MailMessage] {
@@ -419,7 +432,8 @@ final class MailStore: ObservableObject {
                     email: account.email,
                     password: password,
                     full: true,
-                    preferHTML: true
+                    preferHTML: true,
+                    structure: message.structure
                 )
                 syncingAccount = nil
                 guard composePreparationID == preparationID else { return }
@@ -679,6 +693,7 @@ final class MailStore: ObservableObject {
 
     func removeAccount(_ account: MailAccount) {
         stopInboxMonitoring(for: account.email)
+        Task { await GmailIMAPClient.closeReaderConnections() }
         unreadInboxCounts.removeValue(forKey: account.email)
         updateDockBadge()
         KeychainStore.delete(for: account.email)
@@ -970,6 +985,7 @@ final class MailStore: ObservableObject {
                     mailboxPath: message.mailboxPath,
                     email: account.email,
                     password: password,
+                    structure: message.structure,
                     progress: { [weak self] step in
                         Task { @MainActor in
                             // Ignore a late report from a load that was cancelled or replaced.
@@ -1061,7 +1077,8 @@ final class MailStore: ObservableObject {
                     email: account.email,
                     password: password,
                     full: true,
-                    preferHTML: true
+                    preferHTML: true,
+                    structure: message.structure
                 )
                 printable.body = body.content
                 printable.bodyIsHTML = body.isHTML
@@ -1110,6 +1127,7 @@ final class MailStore: ObservableObject {
                     email: account.email,
                     password: password,
                     full: true,
+                    structure: message.structure,
                     progress: { [weak self] step in
                         Task { @MainActor in
                             guard let self, self.messageBodyLoadID == requestID else { return }
@@ -1322,12 +1340,14 @@ final class MailStore: ObservableObject {
                 updated.unread = false
                 return updated
             }
-        } else if message.unread {
-            markRemoteMessageAsRead(message, accountEmail: selectedAccount)
         }
+        // Start the body load first so it takes the shared Gmail connection ahead of the mark-as-read request.
         if message.isRemote && message.body.isEmpty {
             let accountEmail = selectedAccount
             Task { await loadBody(for: message, accountEmail: accountEmail) }
+        }
+        if message.isRemote && message.unread {
+            markRemoteMessageAsRead(message, accountEmail: selectedAccount)
         }
     }
 
@@ -1360,8 +1380,8 @@ final class MailStore: ObservableObject {
                 }
 
                 if message.mailboxPath.caseInsensitiveCompare("INBOX") == .orderedSame,
-                   let state = try? await client.fetchInboxMonitorState(email: account.email, password: password) {
-                    setUnreadInboxCount(state.unreadCount, for: account.email)
+                   let unreadCount = try? await client.fetchUnreadInboxCount(email: account.email, password: password) {
+                    setUnreadInboxCount(unreadCount, for: account.email)
                 }
             } catch {
                 guard selectedAccount == account.email, selectedMailboxPath == message.mailboxPath else { return }

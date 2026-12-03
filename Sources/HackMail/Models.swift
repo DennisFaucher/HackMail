@@ -106,6 +106,12 @@ struct MailAddress: Equatable, Hashable, Sendable {
     }
 }
 
+/// The text parts and attachments of a message, parsed from the BODYSTRUCTURE that came with its list entry.
+struct MessageStructureHint: Equatable, Sendable {
+    let textParts: [IMAPTextPart]
+    let attachments: [MailAttachmentInfo]
+}
+
 struct MailMessage: Identifiable, Equatable, Sendable {
     let id: Int
     let sender: String
@@ -127,6 +133,8 @@ struct MailMessage: Identifiable, Equatable, Sendable {
     var toRecipients: [MailAddress] = []
     var ccRecipients: [MailAddress] = []
     var bccRecipients: [MailAddress] = []
+    /// MIME structure already delivered with the list fetch, so opening the message can skip a BODYSTRUCTURE request.
+    var structure: MessageStructureHint? = nil
 
     var hasAttachments: Bool { !attachments.isEmpty }
 }

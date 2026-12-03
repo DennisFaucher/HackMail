@@ -26,6 +26,7 @@ private let mailTableColumns: [GridItem] = [
 
 struct MailWindow: View {
     @EnvironmentObject private var store: MailStore
+    @ObservedObject private var imapActivity = IMAPActivity.shared
     @State private var showingSidebar = true
     @FocusState private var messageListFocused: Bool
 
@@ -224,6 +225,25 @@ struct MailWindow: View {
                 .overlay(Capsule().stroke(Paper.border, lineWidth: 1))
                 .padding(.bottom, 8)
                 .accessibilityElement(children: .combine)
+            } else if store.syncingAccount == nil, store.loadingMessageID == nil, let since = imapActivity.busySince {
+                // Background Gmail work with no progress UI of its own (Inbox checks, mark as read, star).
+                // Shown only after a couple of seconds so quick requests do not flicker.
+                TimelineView(.periodic(from: since, by: 1)) { context in
+                    let elapsed = max(0, Int(context.date.timeIntervalSince(since)))
+                    if elapsed >= 2 {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Working with Gmail in the background…").lineLimit(1)
+                            Text("\(elapsed) s").monospacedDigit()
+                        }
+                        .font(.system(size: 11.5)).foregroundStyle(Paper.ink)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(Paper.panel, in: Capsule())
+                        .overlay(Capsule().stroke(Paper.border, lineWidth: 1))
+                        .padding(.bottom, 8)
+                        .accessibilityElement(children: .combine)
+                    }
+                }
             }
         }
         .frame(height: 290)
