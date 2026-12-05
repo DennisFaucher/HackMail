@@ -37,7 +37,16 @@ struct MailWindow: View {
                 MailToolbar(showingSidebar: $showingSidebar, messageListFocused: $messageListFocused)
                 VStack(spacing: 10) {
                     messageList
-                    MessageReader(message: store.selectedMessage)
+                    if store.isMultiSelectionActive {
+                        ContentUnavailableView(
+                            "\(store.selectedMessages.count) messages selected",
+                            systemImage: "square.stack",
+                            description: Text("Use the toolbar to move, flag, or delete them.")
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        MessageReader(message: store.selectedMessage)
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.bottom, 10)
@@ -540,7 +549,9 @@ private struct MailToolbar: View {
     }
 
     private var canApplyBulkAction: Bool {
-        !store.selectedMessages.isEmpty && store.selectedMessages.allSatisfy(\.isRemote) && store.syncingAccount == nil
+        // A message body that is still loading must not hold up a bulk action on other messages.
+        !store.selectedMessages.isEmpty && store.selectedMessages.allSatisfy(\.isRemote)
+            && (store.syncingAccount == nil || store.loadingMessageID != nil)
     }
 
     private var moveMailboxPopover: some View {

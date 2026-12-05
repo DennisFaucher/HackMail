@@ -975,7 +975,7 @@ final class MailStore: ObservableObject {
                 messageBodyBeforeLoad = nil
                 messageLoadProgress = nil
                 messageLoadStartedAt = nil
-                if syncingAccount == account.email { syncingAccount = nil }
+                if syncingAccount == account.email, actionStartedAt == nil { syncingAccount = nil }
             }
         }
         do {
@@ -1027,6 +1027,9 @@ final class MailStore: ObservableObject {
 
     func cancelCurrentMessageLoad() {
         guard let messageID = loadingMessageID else { return }
+        // The Cancel button really aborts the request, so close the read connection (moving to another message
+        // does not: it lets the in-flight request finish and keeps the connection warm).
+        Task { await GmailIMAPClient.abortMessageReads() }
         let accountEmail = selectedAccount
         let previousBody = messageBodyBeforeLoad ?? ""
         messageBodyLoadID = UUID()
@@ -1116,7 +1119,7 @@ final class MailStore: ObservableObject {
                 messageBodyBeforeLoad = nil
                 messageLoadProgress = nil
                 messageLoadStartedAt = nil
-                if syncingAccount == account.email { syncingAccount = nil }
+                if syncingAccount == account.email, actionStartedAt == nil { syncingAccount = nil }
             }
         }
         do {
@@ -1328,7 +1331,11 @@ final class MailStore: ObservableObject {
             isMultiSelectionActive = false
             selectionAnchorID = message.id
         }
-        focusMessage(message)
+        // Shift/Command clicks build a group for a bulk action: do not fetch or mark-as-read the clicked message,
+        // and leave the focused (anchor) message as it is. Only a plain click reads a message.
+        if !isMultiSelectionActive {
+            focusMessage(message)
+        }
     }
 
     private func focusMessage(_ message: MailMessage) {
@@ -1361,9 +1368,11 @@ final class MailStore: ObservableObject {
 
         Task {
             defer { markingReadMessageKeys.remove(key) }
+            // The body the user is waiting for goes first: let an in-flight body load use the shared Gmail
+            // connection (which may still be logging in) before marking the message read.
+            if let pendingBodyLoad = messageBodyLoadTask { _ = try? await pendingBodyLoad.value }
             do {
-                let client = GmailIMAPClient()
-                try await client.markAsRead(
+                let unreadCount = try await GmailIMAPClient().markAsReadAndFetchUnreadCount(
                     uid: message.id,
                     mailboxPath: message.mailboxPath,
                     email: account.email,
@@ -1379,8 +1388,7 @@ final class MailStore: ObservableObject {
                     }
                 }
 
-                if message.mailboxPath.caseInsensitiveCompare("INBOX") == .orderedSame,
-                   let unreadCount = try? await client.fetchUnreadInboxCount(email: account.email, password: password) {
+                if let unreadCount {
                     setUnreadInboxCount(unreadCount, for: account.email)
                 }
             } catch {

@@ -131,14 +131,20 @@ struct GmailIMAPClient {
         progress: (@Sendable (MailboxLoadProgress) -> Void)? = nil
     ) async throws -> FetchedMessageBody {
         // Reads share one logged-in connection per account, so a click on a message skips connect and login.
-        try await IMAPReaderPool.shared.run(email: email, password: password, progress: progress, purpose: "readMessage") { session in
+        try await IMAPReaderPool.shared.run(email: email, password: password, lane: .read, progress: progress, purpose: "readMessage") { session in
             try await session.fetchBody(mailboxPath: mailboxPath, uid: uid, full: full, preferHTML: preferHTML, hint: structure)
         }
     }
 
-    /// Closes the shared read connections (for example before the Mac sleeps, or when an account is removed).
+    /// Closes the shared connections (for example before the Mac sleeps, or when an account is removed).
     static func closeReaderConnections() async {
         await IMAPReaderPool.shared.closeAll()
+    }
+
+    /// Aborts whatever message read is in flight by closing the read connection (the Cancel button). Moving on to
+    /// another message does not use this: it lets the in-flight request finish so the connection stays warm.
+    static func abortMessageReads() async {
+        await IMAPReaderPool.shared.closeAll(lane: .read)
     }
 
     func fetchAttachment(
@@ -220,17 +226,12 @@ struct GmailIMAPClient {
         }
     }
 
-    func markAsRead(uid: Int, mailboxPath: String, email: String, password: String) async throws {
-        try await IMAPReaderPool.shared.run(email: email, password: password, progress: nil, purpose: "markAsRead") { session in
-            try await session.markAsRead(mailboxPath: mailboxPath, uid: uid)
-        }
-    }
-
-    /// Server-reported unread count for the Inbox, over the shared read connection. Cheaper than
-    /// `fetchInboxMonitorState`, which also searches every UID.
-    func fetchUnreadInboxCount(email: String, password: String) async throws -> Int {
-        try await IMAPReaderPool.shared.run(email: email, password: password, progress: nil, purpose: "unreadCount") { session in
-            try await session.unreadCount(mailboxPath: "INBOX")
+    /// Marks a message read and, for the Inbox, returns the server's new unread count, in one round trip on the
+    /// background connection (so it never delays the message text the user is waiting for). Idempotent.
+    func markAsReadAndFetchUnreadCount(uid: Int, mailboxPath: String, email: String, password: String) async throws -> Int? {
+        let countsInbox = mailboxPath.caseInsensitiveCompare("INBOX") == .orderedSame
+        return try await IMAPReaderPool.shared.run(email: email, password: password, lane: .background, progress: nil, purpose: "markAsRead") { session in
+            try await session.markAsRead(mailboxPath: mailboxPath, uid: uid, countUnread: countsInbox)
         }
     }
 
@@ -414,7 +415,14 @@ actor KeyedAsyncGate {
     }
 }
 
-/// One logged-in IMAP connection per account, reused for message reads so a click skips connect, LOGIN and
+/// Separate connections per account so background housekeeping (mark as read, unread count) can never queue ahead
+/// of the message text the user is waiting for.
+private enum IMAPPoolLane: String {
+    case read
+    case background
+}
+
+/// One logged-in IMAP connection per account and lane, reused for message reads so a click skips connect, LOGIN and
 /// LOGOUT. Operations on an account run one at a time. Credentials are passed in per call and never stored here.
 /// A connection that fails is discarded; if a reused connection turns out to be dead, the operation is retried
 /// once on a fresh one (reads and \Seen are idempotent). Idle connections are closed after ten minutes, and all
@@ -430,11 +438,12 @@ private actor IMAPReaderPool {
     func run<T: Sendable>(
         email: String,
         password: String,
+        lane: IMAPPoolLane,
         progress: (@Sendable (MailboxLoadProgress) -> Void)?,
         purpose: String,
         operation: @Sendable (IMAPSession) async throws -> T
     ) async throws -> T {
-        let key = email.lowercased()
+        let key = "\(email.lowercased())|\(lane.rawValue)"
         try await gate.acquire(key)
         idleGeneration[key, default: 0] += 1 // an idle expiry that was pending no longer applies
         do {
@@ -468,7 +477,7 @@ private actor IMAPReaderPool {
             let reused = reusable != nil
             let session = reusable ?? IMAPSession(purpose: purpose)
             await session.setProgress(progress)
-            await session.beginWork()
+            let generation = await session.beginWork()
             do {
                 let result: T = try await withTaskCancellationHandler {
                     if !reused {
@@ -477,8 +486,12 @@ private actor IMAPReaderPool {
                     }
                     return try await operation(session)
                 } onCancel: {
-                    // Cancelling an in-flight read closes its connection; the next read opens a new one.
-                    Task { await session.close() }
+                    // Moving on to another message cancels this read, but its connection is the warm one the next
+                    // read needs: let the request finish. Only abandon it if it is still stuck after a while.
+                    Task {
+                        try? await Task.sleep(for: .seconds(10))
+                        await session.closeIfStillWorking(generation)
+                    }
                 }
                 await session.endWork()
                 return result
@@ -516,11 +529,12 @@ private actor IMAPReaderPool {
         await session.close()
     }
 
-    func closeAll() {
-        let open = Array(sessions.values)
-        sessions = [:]
-        idleGeneration = [:]
-        for session in open { Task { await session.close() } }
+    func closeAll(lane: IMAPPoolLane? = nil) {
+        let keys = sessions.keys.filter { lane == nil || $0.hasSuffix("|\(lane!.rawValue)") }
+        for key in keys {
+            if let session = sessions.removeValue(forKey: key) { Task { await session.close() } }
+            idleGeneration[key] = nil
+        }
     }
 }
 
@@ -682,6 +696,8 @@ private actor IMAPSession {
     private var isBusy = false
     /// The mailbox this connection currently has selected (reused connections skip a repeat SELECT).
     private(set) var selectedPath: String?
+    private var workGeneration = 0
+    private var isOpening = false
     private var sessionStart = ContinuousClock.now
 
     init(purpose: String) {
@@ -725,6 +741,8 @@ private actor IMAPSession {
     }
 
     func open(email: String, password: String) async throws {
+        isOpening = true
+        defer { isOpening = false }
         if !isCounted {
             isCounted = true
             Self.counters.withLock { $0.active += 1 }
@@ -860,7 +878,19 @@ private actor IMAPSession {
     var isOpen: Bool { connection != nil }
 
     /// A pooled connection is busy only while an operation runs, never while it sits idle between clicks.
-    func beginWork() { setBusy(true) }
+    @discardableResult
+    func beginWork() -> Int {
+        workGeneration += 1
+        setBusy(true)
+        return workGeneration
+    }
+
+    /// Closes the connection if the operation that was cancelled is still running (and is past login), so a stuck
+    /// request is eventually abandoned while a request that merely finished slowly keeps its warm connection.
+    func closeIfStillWorking(_ generation: Int) {
+        guard isBusy, workGeneration == generation, !isOpening else { return }
+        close()
+    }
     func endWork() {
         progress = nil
         if buffered.isEmpty { buffered = Data() } // give back the read buffer's capacity between clicks
@@ -882,19 +912,16 @@ private actor IMAPSession {
         selectedPath = path
     }
 
-    /// Sets \Seen in one round trip (select/NOOP and STORE pipelined). Idempotent, so safe to retry.
-    func markAsRead(mailboxPath: String, uid: Int) async throws {
+    /// Sets \Seen and, if asked, reads the mailbox's unread count: select/NOOP, STORE and SEARCH pipelined into one
+    /// round trip. Idempotent, so safe to retry.
+    func markAsRead(mailboxPath: String, uid: Int, countUnread: Bool) async throws -> Int? {
         let prelude = try mailboxPrelude(mailboxPath)
-        let responses = try await pipeline([prelude.command, "UID STORE \(uid) +FLAGS.SILENT (\\Seen)"])
+        var commands = [prelude.command, "UID STORE \(uid) +FLAGS.SILENT (\\Seen)"]
+        if countUnread { commands.append("UID SEARCH UNSEEN") }
+        let responses = try await pipeline(commands)
         try acceptPrelude(responses[0], path: mailboxPath, selects: prelude.selects)
-    }
-
-    /// Server-reported unread count for a mailbox in one round trip.
-    func unreadCount(mailboxPath: String) async throws -> Int {
-        let prelude = try mailboxPrelude(mailboxPath)
-        let responses = try await pipeline([prelude.command, "UID SEARCH UNSEEN"])
-        try acceptPrelude(responses[0], path: mailboxPath, selects: prelude.selects)
-        return IMAPServerResponseParser.parseSearchUIDs(responses[1].lines).count
+        guard countUnread else { return nil }
+        return IMAPServerResponseParser.parseSearchUIDs(responses[2].lines).count
     }
 
     func waitForInboxExists(after initialCount: Int, timeout: Duration) async throws -> (messageCount: Int, sawNewMessage: Bool, hasMailboxChange: Bool) {
@@ -1138,10 +1165,6 @@ private actor IMAPSession {
         guard let uidSet = makeUIDSet(uids) else { return }
         let operation = starred ? "+FLAGS.SILENT" : "-FLAGS.SILENT"
         _ = try await command("UID STORE \(uidSet) \(operation) (\\Flagged)")
-    }
-
-    func markAsRead(uid: Int) async throws {
-        _ = try await command("UID STORE \(uid) +FLAGS.SILENT (\\Seen)")
     }
 
     func move(uid: Int, to destination: String) async throws {
