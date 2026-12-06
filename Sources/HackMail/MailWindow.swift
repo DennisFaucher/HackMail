@@ -686,18 +686,22 @@ private struct MessageReader: View {
                 VStack(alignment: .leading, spacing: 0) {
                     Text("MESSAGE  ·  \(message.time.uppercased())")
                         .font(.system(size: 10.5, weight: .bold)).tracking(1.1).foregroundStyle(Paper.secondary)
+                        .textSelection(.enabled)
                     Text(message.subject).font(.custom(Paper.mailFont, size: 25)).fontWeight(.semibold).lineSpacing(2).padding(.top, 6).padding(.bottom, 14)
+                        .textSelection(.enabled)
                     HStack(spacing: 8) {
                         Circle().fill(Paper.selected).frame(width: 30, height: 30).overlay {
                             Text(String(message.sender.prefix(1))).font(.system(size: 13, weight: .semibold)).foregroundStyle(Paper.accent)
                         }
                         VStack(alignment: .leading, spacing: 2) {
                             Text(message.sender).font(.system(size: 12.5, weight: .semibold))
+                                .textSelection(.enabled)
                             Text(message.senderEmail).font(.system(size: 11.5)).foregroundStyle(Paper.secondary)
                                 .textSelection(.enabled)
                         }
                         Spacer()
                         Text(message.time).font(.system(size: 11.5)).foregroundStyle(Paper.secondary)
+                            .textSelection(.enabled)
                     }.padding(.vertical, 8)
                     if !message.toRecipients.isEmpty || !message.ccRecipients.isEmpty || !message.bccRecipients.isEmpty {
                         VStack(alignment: .leading, spacing: 3) {
